@@ -1,0 +1,289 @@
+name: Verify P1-1 and Build Personal RVX Patches (.rvp)
+
+on:
+  workflow_dispatch:
+    inputs:
+      inject_intentional_failure:
+        description: "Trigger 1 intentional failing Android test to verify CI fails on test failure"
+        required: false
+        default: false
+        type: boolean
+  push:
+    branches:
+      - main
+      - dev
+
+permissions:
+  contents: read
+  packages: read
+
+jobs:
+  build_rvp:
+    name: Apply Patch & Build Clean .rvp
+    runs-on: ubuntu-latest
+    outputs:
+      commit_sha: ${{ steps.meta.outputs.commit_sha }}
+      upstream_sha: ${{ steps.upstream.outputs.upstream_sha }}
+      patch_sha256: ${{ steps.patch.outputs.patch_sha256 }}
+      rvp_sha256: ${{ steps.rvp.outputs.rvp_sha256 }}
+      rvp_name: ${{ steps.rvp.outputs.rvp_name }}
+      rvp_bytes: ${{ steps.rvp.outputs.rvp_bytes }}
+    steps:
+      - name: Checkout personal repo
+        uses: actions/checkout@v5
+
+      - name: Record Commit SHA
+        id: meta
+        run: |
+          echo "commit_sha=$GITHUB_SHA" >> "$GITHUB_OUTPUT"
+          echo "Commit SHA: $GITHUB_SHA"
+
+      - name: Clone Official Upstream RVX (v5.14.1)
+        id: upstream
+        run: |
+          rm -rf upstream
+          git clone --depth 1 --branch v5.14.1 https://github.com/inotia00/revanced-patches.git upstream
+          UPSTREAM_SHA=$(git -C upstream rev-parse HEAD)
+          echo "upstream_sha=$UPSTREAM_SHA" >> "$GITHUB_OUTPUT"
+          echo "Upstream v5.14.1 SHA: $UPSTREAM_SHA"
+
+      - name: Verify & Apply VR Fallback Patch
+        id: patch
+        run: |
+          PATCH_FILE="$GITHUB_WORKSPACE/docs/rvx-v5.14.1-vr-fallback-v6.patch"
+          PATCH_SHA=$(sha256sum "$PATCH_FILE" | awk '{print $1}')
+          echo "patch_sha256=$PATCH_SHA" >> "$GITHUB_OUTPUT"
+          echo "Patch File: $PATCH_FILE"
+          echo "Patch SHA-256: $PATCH_SHA"
+          git -C upstream apply --check "$PATCH_FILE"
+          git -C upstream apply "$PATCH_FILE"
+          git -C upstream status --short
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v5
+        with:
+          distribution: "zulu"
+          java-version: "17"
+
+      - name: Cache Gradle
+        uses: burrunan/gradle-cache-action@v3
+
+      - name: Build Clean .rvp Bundle
+        working-directory: upstream
+        env:
+          GITHUB_ACTOR: ${{ github.actor }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          chmod +x gradlew
+          ./gradlew build --no-daemon
+
+      - name: Compute .rvp SHA-256
+        id: rvp
+        run: |
+          RVP_FILE=$(find upstream/patches/build/libs -maxdepth 2 -type f -name '*.rvp' | head -n 1)
+          if [ -z "$RVP_FILE" ]; then
+            echo "No .rvp file found in upstream/patches/build/libs"
+            exit 1
+          fi
+          RVP_NAME=$(basename "$RVP_FILE")
+          RVP_BYTES=$(wc -c < "$RVP_FILE")
+          RVP_SHA=$(sha256sum "$RVP_FILE" | awk '{print $1}')
+          echo "rvp_path=$RVP_FILE" >> "$GITHUB_OUTPUT"
+          echo "rvp_name=$RVP_NAME" >> "$GITHUB_OUTPUT"
+          echo "rvp_bytes=$RVP_BYTES" >> "$GITHUB_OUTPUT"
+          echo "rvp_sha256=$RVP_SHA" >> "$GITHUB_OUTPUT"
+          echo "RVP: $RVP_FILE ($RVP_BYTES bytes)"
+          echo "RVP SHA-256: $RVP_SHA"
+
+      - name: Upload Clean .rvp Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: rvx-personal-patches-rvp
+          path: ${{ steps.rvp.outputs.rvp_path }}
+          if-no-files-found: error
+
+  android_p1_1_verification:
+    name: Real Android Loopback Test (P1-1)
+    needs: build_rvp
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout personal repo
+        uses: actions/checkout@v5
+
+      - name: Clone Official Upstream RVX (v5.14.1) & Apply Patch
+        run: |
+          rm -rf upstream
+          git clone --depth 1 --branch v5.14.1 https://github.com/inotia00/revanced-patches.git upstream
+          PATCH_FILE="$GITHUB_WORKSPACE/docs/rvx-v5.14.1-vr-fallback-v6.patch"
+          git -C upstream apply --check "$PATCH_FILE"
+          git -C upstream apply "$PATCH_FILE"
+
+      - name: Stage Temporary androidTest Harness (Never Included in .rvp)
+        run: |
+          mkdir -p upstream/extensions/shared/src/androidTest/java/app/revanced/extension/shared/patches/spoof/requests
+          cp ci/android-test/AndroidManifest.xml upstream/extensions/shared/src/androidTest/AndroidManifest.xml
+          cp ci/android-test/VrAuthTransmitRaceAndroidTest.kt upstream/extensions/shared/src/androidTest/java/app/revanced/extension/shared/patches/spoof/requests/VrAuthTransmitRaceAndroidTest.kt
+          python3 - <<'PYEOF'
+          p = "upstream/extensions/shared/build.gradle.kts"
+          txt = open(p, encoding="utf-8").read()
+          if "testInstrumentationRunner" not in txt:
+              txt = txt.replace(
+                  "minSdk = 24",
+                  'minSdk = 24\n        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"',
+                  1,
+              )
+          if "androidTestImplementation" not in txt:
+              txt = txt.replace(
+                  "compileOnly(project(\":extensions:shared:stub\"))",
+                  "compileOnly(project(\":extensions:shared:stub\"))\n"
+                  "    androidTestImplementation(\"junit:junit:4.13.2\")\n"
+                  "    androidTestImplementation(\"androidx.test:runner:1.6.2\")\n"
+                  "    androidTestImplementation(\"androidx.test.ext:junit:1.2.1\")",
+                  1,
+              )
+          open(p, "w", encoding="utf-8").write(txt)
+          PYEOF
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v5
+        with:
+          distribution: "zulu"
+          java-version: "17"
+
+      - name: Cache Gradle
+        uses: burrunan/gradle-cache-action@v3
+
+      - name: Build Debug & AndroidTest APKs
+        working-directory: upstream
+        env:
+          GITHUB_ACTOR: ${{ github.actor }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          chmod +x gradlew
+          ./gradlew :extensions:shared:assembleDebugAndroidTest --no-daemon
+
+      - name: Run connectedDebugAndroidTest on Android Emulator
+        uses: reactivecircus/android-emulator-runner@v2
+        env:
+          GITHUB_ACTOR: ${{ github.actor }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INJECT_INTENTIONAL_FAILURE: ${{ inputs.inject_intentional_failure || false }}
+        with:
+          api-level: 34
+          arch: x86_64
+          target: default
+          emulator-options: -no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim
+          disable-animations: true
+          script: |
+            bash <<'EOF'
+            set -o pipefail
+            adb logcat -c || true
+            EXTRA_ARGS=()
+            if [ "${INJECT_INTENTIONAL_FAILURE:-false}" = "true" ]; then
+              EXTRA_ARGS+=(-Pandroid.testInstrumentationRunnerArguments.forceIntentionalFailure=true)
+            fi
+            set +e
+            (cd upstream && ./gradlew :extensions:shared:connectedDebugAndroidTest "${EXTRA_ARGS[@]}" --no-daemon --info) 2>&1 | tee android_test_run.log
+            GRADLE_RC=${PIPESTATUS[0]}
+            set -e
+            adb logcat -d -s RVX_P1_1_TEST:I > android_p1_1_logcat.txt || true
+            echo "GRADLE_EXIT_CODE=$GRADLE_RC" > android_test_exit.env
+            exit "$GRADLE_RC"
+            EOF
+
+      - name: Summarize Results & Per-Case Server Records
+        if: always()
+        env:
+          COMMIT_SHA: ${{ needs.build_rvp.outputs.commit_sha }}
+          UPSTREAM_SHA: ${{ needs.build_rvp.outputs.upstream_sha }}
+          PATCH_SHA256: ${{ needs.build_rvp.outputs.patch_sha256 }}
+          RVP_NAME: ${{ needs.build_rvp.outputs.rvp_name }}
+          RVP_BYTES: ${{ needs.build_rvp.outputs.rvp_bytes }}
+          RVP_SHA256: ${{ needs.build_rvp.outputs.rvp_sha256 }}
+          INJECT_INTENTIONAL_FAILURE: ${{ inputs.inject_intentional_failure || false }}
+        run: |
+          python3 - <<'PYEOF'
+          import os
+          import re
+
+          exit_code = "unknown"
+          if os.path.exists("android_test_exit.env"):
+              for line in open("android_test_exit.env", encoding="utf-8"):
+                  if line.startswith("GRADLE_EXIT_CODE="):
+                      exit_code = line.strip().split("=", 1)[1]
+
+          lines = []
+          for src in ("android_p1_1_logcat.txt", "android_test_run.log"):
+              if os.path.exists(src):
+                  for raw in open(src, encoding="utf-8", errors="replace"):
+                      if "ANDROID_P1_1_REPORT" in raw:
+                          lines.append(raw.strip())
+              if lines:
+                  break
+
+          pattern = re.compile(
+              r"ANDROID_P1_1_REPORT\s+case=(\S+)\s+connections=(\d+)\s+headers_received=(\d+)\s+"
+              r"bodies_received=(\d+)\s+total_body_bytes=(\d+)\s+auth_values=(.*)"
+          )
+          seen = set()
+          records = []
+          for line in lines:
+              m = pattern.search(line)
+              if not m:
+                  continue
+              case_name = m.group(1)
+              if case_name in seen:
+                  continue
+              seen.add(case_name)
+              records.append(m.groups())
+
+          with open("android_p1_1_server_records.txt", "w", encoding="utf-8") as out:
+              out.write(f"GRADLE_EXIT_CODE={exit_code}\n")
+              out.write(f"INJECT_INTENTIONAL_FAILURE={os.environ.get('INJECT_INTENTIONAL_FAILURE', 'false')}\n")
+              for rec in records:
+                  out.write(
+                      f"case={rec[0]} connections={rec[1]} headers_received={rec[2]} "
+                      f"bodies_received={rec[3]} total_body_bytes={rec[4]} auth_values={rec[5]}\n"
+                  )
+
+          summary_lines = [
+              "### Option B Verification Summary",
+              f"- **CI Commit SHA**: `{os.environ.get('COMMIT_SHA', '')}`",
+              f"- **Upstream v5.14.1 SHA**: `{os.environ.get('UPSTREAM_SHA', '')}`",
+              f"- **Patch SHA-256**: `{os.environ.get('PATCH_SHA256', '')}`",
+              f"- **Output .rvp**: `{os.environ.get('RVP_NAME', '')}` ({os.environ.get('RVP_BYTES', '')} bytes)",
+              f"- **.rvp SHA-256**: `{os.environ.get('RVP_SHA256', '')}`",
+              f"- **Gradle Exit Code**: `{exit_code}` (intentional failure probe: `{os.environ.get('INJECT_INTENTIONAL_FAILURE', 'false')}`)",
+              "",
+              "#### Per-Case Local Loopback Server Records",
+              "| Case | Connections | Auth Headers | Bodies | Body Bytes | Received Auth Values |",
+              "| :--- | :---: | :---: | :---: | :---: | :--- |",
+          ]
+          if records:
+              for rec in records:
+                  summary_lines.append(
+                      f"| `{rec[0]}` | {rec[1]} | {rec[2]} | {rec[3]} | {rec[4]} | `{rec[5]}` |"
+                  )
+          else:
+              summary_lines.append("| _(no ANDROID_P1_1_REPORT lines captured)_ | - | - | - | - | - |")
+
+          summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+          if summary_path:
+              with open(summary_path, "a", encoding="utf-8") as sf:
+                  sf.write("\n".join(summary_lines) + "\n")
+          print("\n".join(summary_lines))
+          PYEOF
+
+      - name: Upload AndroidTest Logs & Reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-p1-1-verification-reports
+          path: |
+            android_test_run.log
+            android_test_exit.env
+            android_p1_1_logcat.txt
+            android_p1_1_server_records.txt
+            upstream/extensions/shared/build/outputs/androidTest-results/
+            upstream/extensions/shared/build/reports/androidTests/
+          if-no-files-found: warn
