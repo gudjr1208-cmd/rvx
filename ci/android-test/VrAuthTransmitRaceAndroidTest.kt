@@ -1,5 +1,6 @@
 package app.revanced.extension.shared.patches.spoof.requests
 
+import android.content.ContextWrapper
 import android.util.Log
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
@@ -215,7 +216,19 @@ class VrAuthTransmitRaceAndroidTest {
     @Before
     fun setUp() {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
-        Utils.setContext(context)
+        val versionName = try {
+            context.packageManager.getPackageInfo(context.packageName, 0).versionName
+        } catch (_: Exception) {
+            null
+        }
+        val effectiveContext = if (versionName == null) {
+            object : ContextWrapper(context) {
+                override fun getPackageName(): String = "android"
+            }
+        } else {
+            context
+        }
+        Utils.setContext(effectiveContext)
         resetAuthState()
         server = LoopbackCaptureServer()
     }
@@ -223,7 +236,9 @@ class VrAuthTransmitRaceAndroidTest {
     @After
     fun tearDown() {
         try {
-            server.close()
+            if (::server.isInitialized) {
+                server.close()
+            }
         } finally {
             resetAuthState()
         }
