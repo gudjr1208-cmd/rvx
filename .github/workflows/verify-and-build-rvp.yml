@@ -120,7 +120,9 @@ jobs:
 
       - name: Stage Temporary androidTest Harness (Never Included in .rvp)
         run: |
+          mkdir -p upstream/extensions/shared/src/debug
           mkdir -p upstream/extensions/shared/src/androidTest/java/app/revanced/extension/shared/patches/spoof/requests
+          cp ci/android-test/AndroidManifest.xml upstream/extensions/shared/src/debug/AndroidManifest.xml
           cp ci/android-test/AndroidManifest.xml upstream/extensions/shared/src/androidTest/AndroidManifest.xml
           cp ci/android-test/VrAuthTransmitRaceAndroidTest.kt upstream/extensions/shared/src/androidTest/java/app/revanced/extension/shared/patches/spoof/requests/VrAuthTransmitRaceAndroidTest.kt
           python3 - <<'PYEOF'
