@@ -1,0 +1,1019 @@
+diff --git a/extensions/shared/src/main/java/app/revanced/extension/shared/patches/auth/YouTubeVRAuthPatch.java b/extensions/shared/src/main/java/app/revanced/extension/shared/patches/auth/YouTubeVRAuthPatch.java
+--- a/extensions/shared/src/main/java/app/revanced/extension/shared/patches/auth/YouTubeVRAuthPatch.java
++++ b/extensions/shared/src/main/java/app/revanced/extension/shared/patches/auth/YouTubeVRAuthPatch.java
+@@ -18,6 +18,13 @@
+ import org.json.JSONException;
+ import org.json.JSONObject;
+ 
++import java.util.ArrayList;
++import java.util.Collections;
++import java.util.IdentityHashMap;
++import java.util.List;
++import java.util.Set;
++import java.util.concurrent.CountDownLatch;
++
+ import app.revanced.extension.shared.settings.preference.SharedPrefCategory;
+ import app.revanced.extension.shared.ui.CustomDialog;
+ import app.revanced.extension.shared.utils.BaseThemeUtils;
+@@ -25,28 +32,106 @@
+ import app.revanced.extension.shared.utils.Utils;
+ 
+ public class YouTubeVRAuthPatch {
++    private static final Object AUTH_LOCK = new Object();
++
++    private static final class RefreshAttempt {
++        final String refreshToken;
++        final long sessionGeneration;
++        final CountDownLatch latch = new CountDownLatch(1);
++        volatile boolean succeeded;
++
++        RefreshAttempt(String refreshToken, long sessionGeneration) {
++            this.refreshToken = refreshToken;
++            this.sessionGeneration = sessionGeneration;
++        }
++    }
++
++    public static final class VrTransmitHandle {
++        private final long sessionGeneration;
++        private final String authorizationSnapshot;
++        @Nullable
++        private final Runnable cancelAction;
++        private volatile boolean revoked;
++
++        VrTransmitHandle(
++                long sessionGeneration,
++                String authorizationSnapshot,
++                @Nullable Runnable cancelAction
++        ) {
++            this.sessionGeneration = sessionGeneration;
++            this.authorizationSnapshot = authorizationSnapshot;
++            this.cancelAction = cancelAction;
++        }
++
++        public boolean isActive() {
++            if (revoked) {
++                return false;
++            }
++            return isAuthorizationStillValid(sessionGeneration, authorizationSnapshot);
++        }
++
++        void revoke() {
++            revoked = true;
++        }
++
++        void cancelQuietly() {
++            if (cancelAction != null) {
++                try {
++                    cancelAction.run();
++                } catch (Exception ignored) {
++                }
++            }
++        }
++    }
++
+     /**
+      * The last time the access token was updated.
+      */
+-    private static long lastTimeAccessTokenUpdated = 0L;
++    private static volatile long lastTimeAccessTokenUpdated = 0L;
+ 
+     /**
+      * Access token expiration time.
+      */
+-    private static long accessTokenExpiration = 1770 * 1000L;
++    private static volatile long accessTokenExpiration = 1770 * 1000L;
++
++    /**
++     * Hard expiration timestamp after which cached authorization must not be reused.
++     */
++    private static volatile long accessTokenHardExpiration = 0L;
++
++    /**
++     * Incremented only on explicit session changes (clearAll / new activation code / new refresh token),
++     * never on natural access-token expiration.
++     */
++    private static long sessionGeneration = 0L;
++
++    @Nullable
++    private static RefreshAttempt inFlightRefresh = null;
++
++    private static final Set<VrTransmitHandle> activeTransmitHandles =
++            Collections.newSetFromMap(new IdentityHashMap<>());
+ 
+     public static void checkAccessToken() {
+-        if (isRefreshTokenAvailable()) {
++        final boolean shouldRefresh;
++        synchronized (AUTH_LOCK) {
++            shouldRefresh = isRefreshTokenAvailable();
++        }
++        if (shouldRefresh) {
+             setAccessToken();
+         }
+     }
+ 
+     public static void clearAll() {
+-        saveDeviceCode("");
+-        saveRefreshToken("");
+-        lastTimeAccessTokenUpdated = 0L;
+-        accessTokenExpiration = 1770 * 1000L;
+-        authorization = "";
++        List<VrTransmitHandle> handlesToCancel;
++        synchronized (AUTH_LOCK) {
++            saveDeviceCode("");
++            saveRefreshToken("");
++            clearCachedAuthorizationLocked();
++            inFlightRefresh = null;
++            sessionGeneration++;
++            handlesToCancel = revokeActiveHandlesLocked();
++        }
++        cancelHandles(handlesToCancel);
+ 
+         Utils.showToastShort(str("revanced_spoof_streaming_data_sign_in_android_vr_toast_reset"));
+     }
+@@ -60,7 +145,10 @@
+                 String deviceCode = jsonObject.getString("device_code");
+                 String activationCode = jsonObject.getString("user_code");
+ 
+-                saveDeviceCode(deviceCode);
++                synchronized (AUTH_LOCK) {
++                    saveDeviceCode(deviceCode);
++                    sessionGeneration++;
++                }
+ 
+                 String dialogTitle = str("revanced_spoof_streaming_data_sign_in_android_vr_activation_code_dialog_title");
+                 String dialogMessage = str("revanced_spoof_streaming_data_sign_in_android_vr_activation_code_dialog_message", activationCode);
+@@ -113,17 +201,84 @@
+     }
+ 
+     public static void setRefreshToken() {
++        final String deviceCode;
++        final long expectedSessionGeneration;
++        synchronized (AUTH_LOCK) {
++            deviceCode = getDeviceCode();
++            expectedSessionGeneration = sessionGeneration;
++        }
++        if (deviceCode.isEmpty()) {
++            return;
++        }
++
+         JSONObject jsonObject =
+-                fetch(RequestType.GET_REFRESH_TOKEN, getDeviceCode());
++                fetch(RequestType.GET_REFRESH_TOKEN, deviceCode);
+ 
+         if (jsonObject != null) {
++            List<VrTransmitHandle> handlesToCancel = Collections.emptyList();
+             try {
+                 String refreshToken = jsonObject.getString("refresh_token");
+-                saveRefreshToken(refreshToken);
++                synchronized (AUTH_LOCK) {
++                    if (sessionGeneration == expectedSessionGeneration && deviceCode.equals(getDeviceCode())) {
++                        saveRefreshToken(refreshToken);
++                        clearCachedAuthorizationLocked();
++                        inFlightRefresh = null;
++                        sessionGeneration++;
++                        handlesToCancel = revokeActiveHandlesLocked();
++                    }
++                }
+             } catch (JSONException ex) {
+                 Logger.printException(() -> "setRefreshToken failed", ex);
+-            }
+-        }
++            } finally {
++                cancelHandles(handlesToCancel);
++            }
++        }
++    }
++
++    private static void showSuccessDialog(Context mContext) {
++        Utils.runOnMainThread(() -> {
++            String dialogTitle =
++                    str("revanced_spoof_streaming_data_sign_in_android_vr_success_dialog_title");
++            String dialogMessage =
++                    str("revanced_spoof_streaming_data_sign_in_android_vr_success_dialog_message");
++
++            if (BaseThemeUtils.isSupportModernDialog) {
++                Pair<Dialog, LinearLayout> dialogPair = CustomDialog.create(
++                        mContext,
++                        // Title.
++                        dialogTitle,
++                        // Message.
++                        dialogMessage,
++                        // No EditText.
++                        null,
++                        // OK button text.
++                        null,
++                        // OK button action.
++                        () -> {
++                        },
++                        // Cancel button action.
++                        null,
++                        // Neutral button text.
++                        null,
++                        // Neutral button action.
++                        YouTubeVRAuthPatch::clearAll,
++                        // Dismiss dialog when onNeutralClick.
++                        true
++                );
++                dialogPair.first.show();
++            } else {
++                AlertDialog.Builder builder = Utils.getDialogBuilder(mContext);
++                builder.setTitle(dialogTitle);
++                builder.setMessage(dialogMessage);
++                builder.setPositiveButton(android.R.string.ok, (dialog, id) -> dialog.dismiss());
++                builder.show();
++            }
++        });
++    }
++
++    private static void showFailureToasts() {
++        Utils.showToastShort(str("revanced_spoof_streaming_data_sign_in_android_vr_toast_failed"));
++        Utils.showToastShort(str("revanced_spoof_streaming_data_sign_in_android_vr_toast_failed_suggestion"));
+     }
+ 
+     public static void setAccessToken() {
+@@ -131,70 +286,118 @@
+     }
+ 
+     public static void setAccessToken(@Nullable Context mContext) {
+-        final long now = System.currentTimeMillis();
+-        if (lastTimeAccessTokenUpdated > 0L &&
+-                now - lastTimeAccessTokenUpdated < accessTokenExpiration) {
++        RefreshAttempt leaderAttempt = null;
++        RefreshAttempt followerAttempt = null;
++        boolean emptyRefresh = false;
++
++        synchronized (AUTH_LOCK) {
++            final long now = System.currentTimeMillis();
++            if (!authorization.isEmpty() &&
++                    lastTimeAccessTokenUpdated > 0L &&
++                    now - lastTimeAccessTokenUpdated < accessTokenExpiration &&
++                    now < accessTokenHardExpiration) {
++                return;
++            }
++            String refreshToken = getRefreshToken();
++            if (refreshToken.isEmpty()) {
++                clearCachedAuthorizationLocked();
++                emptyRefresh = true;
++            } else if (inFlightRefresh != null &&
++                    inFlightRefresh.sessionGeneration == sessionGeneration &&
++                    refreshToken.equals(inFlightRefresh.refreshToken)) {
++                followerAttempt = inFlightRefresh;
++            } else {
++                leaderAttempt = new RefreshAttempt(refreshToken, sessionGeneration);
++                inFlightRefresh = leaderAttempt;
++            }
++        }
++
++        if (emptyRefresh) {
++            if (mContext != null) {
++                showFailureToasts();
++            }
+             return;
+         }
+-        JSONObject jsonObject =
+-                fetch(RequestType.GET_ACCESS_TOKEN, getRefreshToken());
+-
+-        if (jsonObject != null) {
++
++        if (followerAttempt != null) {
+             try {
+-                String accessToken = jsonObject.getString("access_token");
+-
+-                lastTimeAccessTokenUpdated = System.currentTimeMillis();
+-                int expiresIn = jsonObject.getInt("expires_in");
+-                // Set the access token lifetime to 1770 seconds (00:29:30) instead of 3599 seconds (00:59:59)
+-                accessTokenExpiration = (expiresIn - 60) / 2 * 1000L;
+-                authorization = "Bearer " + accessToken;
+-
++                followerAttempt.latch.await();
++            } catch (InterruptedException ex) {
++                Thread.currentThread().interrupt();
++                return;
++            }
++            if (followerAttempt.succeeded) {
+                 if (mContext != null) {
+-                    Utils.runOnMainThread(() -> {
+-                        String dialogTitle =
+-                                str("revanced_spoof_streaming_data_sign_in_android_vr_success_dialog_title");
+-                        String dialogMessage =
+-                                str("revanced_spoof_streaming_data_sign_in_android_vr_success_dialog_message");
+-
+-                        if (BaseThemeUtils.isSupportModernDialog) {
+-                            Pair<Dialog, LinearLayout> dialogPair = CustomDialog.create(
+-                                    mContext,
+-                                    // Title.
+-                                    dialogTitle,
+-                                    // Message.
+-                                    dialogMessage,
+-                                    // No EditText.
+-                                    null,
+-                                    // OK button text.
+-                                    null,
+-                                    // OK button action.
+-                                    () -> {
+-                                    },
+-                                    // Cancel button action.
+-                                    null,
+-                                    // Neutral button text.
+-                                    null,
+-                                    // Neutral button action.
+-                                    YouTubeVRAuthPatch::clearAll,
+-                                    // Dismiss dialog when onNeutralClick.
+-                                    true
+-                            );
+-                            dialogPair.first.show();
+-                        } else {
+-                            AlertDialog.Builder builder = Utils.getDialogBuilder(mContext);
+-                            builder.setTitle(dialogTitle);
+-                            builder.setMessage(dialogMessage);
+-                            builder.setPositiveButton(android.R.string.ok, (dialog, id) -> dialog.dismiss());
+-                            builder.show();
+-                        }
+-                    });
+-                }
+-            } catch (JSONException ex) {
+-                Logger.printException(() -> "setAccessToken failed", ex);
+-            }
+-        } else if (mContext != null) {
+-            Utils.showToastShort(str("revanced_spoof_streaming_data_sign_in_android_vr_toast_failed"));
+-            Utils.showToastShort(str("revanced_spoof_streaming_data_sign_in_android_vr_toast_failed_suggestion"));
++                    showSuccessDialog(mContext);
++                }
++            } else if (mContext != null) {
++                showFailureToasts();
++            }
++            return;
++        }
++
++        try {
++            JSONObject jsonObject =
++                    fetch(RequestType.GET_ACCESS_TOKEN, leaderAttempt.refreshToken);
++
++            String accessToken = null;
++            int expiresIn = 0;
++            if (jsonObject != null) {
++                try {
++                    accessToken = jsonObject.getString("access_token");
++                    expiresIn = jsonObject.getInt("expires_in");
++                } catch (JSONException ex) {
++                    Logger.printException(() -> "setAccessToken failed", ex);
++                    accessToken = null;
++                }
++            }
++
++            if (accessToken != null && !accessToken.isEmpty() && expiresIn > 60) {
++                final long updatedAt = System.currentTimeMillis();
++                final long softLifetimeMs = (expiresIn - 60L) / 2L * 1000L;
++                final long hardLifetimeMs = (expiresIn - 60L) * 1000L;
++                synchronized (AUTH_LOCK) {
++                    if (sessionGeneration == leaderAttempt.sessionGeneration &&
++                            leaderAttempt.refreshToken.equals(getRefreshToken())) {
++                        lastTimeAccessTokenUpdated = updatedAt;
++                        // Set the access token lifetime to 1770 seconds (00:29:30) instead of 3599 seconds (00:59:59)
++                        accessTokenExpiration = softLifetimeMs;
++                        accessTokenHardExpiration = updatedAt + hardLifetimeMs;
++                        authorization = "Bearer " + accessToken;
++                        leaderAttempt.succeeded = true;
++                    }
++                    if (inFlightRefresh == leaderAttempt) {
++                        inFlightRefresh = null;
++                    }
++                }
++
++                if (leaderAttempt.succeeded && mContext != null) {
++                    showSuccessDialog(mContext);
++                }
++            } else {
++                List<VrTransmitHandle> handlesToCancel = Collections.emptyList();
++                synchronized (AUTH_LOCK) {
++                    if (sessionGeneration == leaderAttempt.sessionGeneration) {
++                        clearCachedAuthorizationLocked();
++                        handlesToCancel = revokeActiveHandlesLocked();
++                    }
++                    leaderAttempt.succeeded = false;
++                    if (inFlightRefresh == leaderAttempt) {
++                        inFlightRefresh = null;
++                    }
++                }
++                cancelHandles(handlesToCancel);
++                if (mContext != null) {
++                    showFailureToasts();
++                }
++            }
++        } finally {
++            synchronized (AUTH_LOCK) {
++                if (inFlightRefresh == leaderAttempt) {
++                    inFlightRefresh = null;
++                }
++            }
++            leaderAttempt.latch.countDown();
+         }
+     }
+ 
+@@ -206,10 +409,104 @@
+     private static final SharedPrefCategory preferences = new SharedPrefCategory("youtube_vr");
+     private static final String deviceCodeKey = "youtube_vr_auth_device_code";
+     private static final String refreshTokenKey = "youtube_vr_auth_refresh_token";
+-    private static String authorization = "";
++    private static volatile String authorization = "";
++
++    private static void clearCachedAuthorizationLocked() {
++        lastTimeAccessTokenUpdated = 0L;
++        accessTokenExpiration = 1770 * 1000L;
++        accessTokenHardExpiration = 0L;
++        authorization = "";
++    }
++
++    private static List<VrTransmitHandle> revokeActiveHandlesLocked() {
++        if (activeTransmitHandles.isEmpty()) {
++            return Collections.emptyList();
++        }
++        List<VrTransmitHandle> snapshot = new ArrayList<>(activeTransmitHandles);
++        activeTransmitHandles.clear();
++        for (VrTransmitHandle handle : snapshot) {
++            handle.revoke();
++        }
++        return snapshot;
++    }
++
++    private static void cancelHandles(List<VrTransmitHandle> handles) {
++        for (VrTransmitHandle handle : handles) {
++            handle.cancelQuietly();
++        }
++    }
++
++    private static String getValidAuthorizationLocked() {
++        if (authorization.isEmpty()) {
++            return "";
++        }
++        if (accessTokenHardExpiration > 0L && System.currentTimeMillis() >= accessTokenHardExpiration) {
++            clearCachedAuthorizationLocked();
++            return "";
++        }
++        return authorization;
++    }
++
++    public static String getValidAuthorization() {
++        synchronized (AUTH_LOCK) {
++            return getValidAuthorizationLocked();
++        }
++    }
++
++    private static boolean isAuthorizationStillValid(long expectedGeneration, @Nullable String candidateAuth) {
++        if (candidateAuth == null || candidateAuth.isEmpty()) {
++            return false;
++        }
++        synchronized (AUTH_LOCK) {
++            return sessionGeneration == expectedGeneration &&
++                    candidateAuth.equals(getValidAuthorizationLocked());
++        }
++    }
++
++    public static boolean isAuthorizationStillValid(@Nullable String candidateAuth) {
++        if (candidateAuth == null || candidateAuth.isEmpty()) {
++            return false;
++        }
++        synchronized (AUTH_LOCK) {
++            return candidateAuth.equals(getValidAuthorizationLocked());
++        }
++    }
++
++    @Nullable
++    public static VrTransmitHandle beginVrTransmit(
++            @Nullable String candidateAuth,
++            @Nullable Runnable cancelAction
++    ) {
++        if (candidateAuth == null || candidateAuth.isEmpty()) {
++            return null;
++        }
++        synchronized (AUTH_LOCK) {
++            if (!candidateAuth.equals(getValidAuthorizationLocked())) {
++                return null;
++            }
++            VrTransmitHandle handle = new VrTransmitHandle(sessionGeneration, candidateAuth, cancelAction);
++            activeTransmitHandles.add(handle);
++            return handle;
++        }
++    }
++
++    public static void endVrTransmit(@Nullable VrTransmitHandle handle) {
++        if (handle == null) {
++            return;
++        }
++        synchronized (AUTH_LOCK) {
++            activeTransmitHandles.remove(handle);
++        }
++    }
++
++    public static boolean hasStoredCredentials() {
++        synchronized (AUTH_LOCK) {
++            return isDeviceCodeAvailable() || isRefreshTokenAvailable() || !authorization.isEmpty();
++        }
++    }
+ 
+     public static String getAuthorization() {
+-        return authorization;
++        return getValidAuthorization();
+     }
+ 
+     private static String getDeviceCode() {
+@@ -221,7 +518,7 @@
+     }
+ 
+     public static boolean isAuthorizationAvailable() {
+-        return !authorization.isEmpty();
++        return !getValidAuthorization().isEmpty();
+     }
+ 
+     public static boolean isDeviceCodeAvailable() {
+diff --git a/extensions/shared/src/main/java/app/revanced/extension/shared/patches/spoof/requests/StreamingDataRequest.kt b/extensions/shared/src/main/java/app/revanced/extension/shared/patches/spoof/requests/StreamingDataRequest.kt
+--- a/extensions/shared/src/main/java/app/revanced/extension/shared/patches/spoof/requests/StreamingDataRequest.kt
++++ b/extensions/shared/src/main/java/app/revanced/extension/shared/patches/spoof/requests/StreamingDataRequest.kt
+@@ -18,11 +18,18 @@
+ import app.revanced.extension.shared.patches.auth.YouTubeVRAuthPatch
+ import app.revanced.extension.shared.patches.components.ByteArrayFilterGroup
+ import app.revanced.extension.shared.patches.spoof.StreamingDataOuterClassPatch.parseFrom
++import app.revanced.extension.shared.requests.Route.CompiledRoute
+ import app.revanced.extension.shared.settings.BaseSettings
+ import app.revanced.extension.shared.utils.Logger
+ import app.revanced.extension.shared.utils.StringRef.str
+ import app.revanced.extension.shared.utils.Utils
+ import com.google.protos.youtube.api.innertube.StreamingDataOuterClass.StreamingData
++import okhttp3.Call
++import okhttp3.Interceptor
++import okhttp3.MediaType.Companion.toMediaType
++import okhttp3.OkHttpClient
++import okhttp3.Request
++import okhttp3.RequestBody.Companion.toRequestBody
+ import org.apache.commons.lang3.StringUtils
+ import java.io.BufferedInputStream
+ import java.io.ByteArrayOutputStream
+@@ -105,7 +112,17 @@
+ 
+     companion object {
+         private const val AUTHORIZATION_HEADER = "Authorization"
++        private const val PAGE_ID_HEADER = "X-Goog-PageId"
++        private const val VISITOR_ID_HEADER = "X-Goog-Visitor-Id"
++        private const val YT_API_URL = "https://youtubei.googleapis.com/youtubei/v1/"
++        private const val VR_CONNECTION_TIMEOUT_SECONDS = 10L
+         private const val MAX_MILLISECONDS_TO_WAIT_FOR_FETCH = 20 * 1000
++        private val JSON_MEDIA_TYPE = "application/json".toMediaType()
++        private val VR_REQUEST_HEADER_KEYS = setOf(
++            AUTHORIZATION_HEADER,
++            PAGE_ID_HEADER,
++            VISITOR_ID_HEADER,
++        )
+ 
+         private val SPOOF_STREAMING_DATA_DEFAULT_CLIENT: ClientType =
+             BaseSettings.SPOOF_STREAMING_DATA_DEFAULT_CLIENT.get()
+@@ -113,6 +130,65 @@
+             YouTubeClient.availableClientTypes(SPOOF_STREAMING_DATA_DEFAULT_CLIENT)
+         private val SPOOF_STREAMING_DATA_USE_JS_BYPASS_FAKE_BUFFERING: Boolean =
+             BaseSettings.SPOOF_STREAMING_DATA_USE_JS_BYPASS_FAKE_BUFFERING.get()
++
++        private class VrTransmitHandleBox {
++            @Volatile
++            var handle: YouTubeVRAuthPatch.VrTransmitHandle? = null
++        }
++
++        internal class PreparedVrCall(
++            val call: Call,
++            val handle: YouTubeVRAuthPatch.VrTransmitHandle,
++        )
++
++        @Throws(IOException::class)
++        private fun abortIfVrAuthInvalidated(chain: Interceptor.Chain) {
++            val handle = chain.request().tag(VrTransmitHandleBox::class.java)?.handle
++            if (handle != null && !handle.isActive()) {
++                chain.call().cancel()
++                throw IOException("VR authorization invalidated before transmit")
++            }
++        }
++
++        private val vrOkHttpClient: OkHttpClient by lazy {
++            OkHttpClient.Builder()
++                .connectTimeout(VR_CONNECTION_TIMEOUT_SECONDS, TimeUnit.SECONDS)
++                .readTimeout(VR_CONNECTION_TIMEOUT_SECONDS, TimeUnit.SECONDS)
++                .writeTimeout(VR_CONNECTION_TIMEOUT_SECONDS, TimeUnit.SECONDS)
++                .addInterceptor { chain ->
++                    abortIfVrAuthInvalidated(chain)
++                    chain.proceed(chain.request())
++                }
++                .addNetworkInterceptor { chain ->
++                    abortIfVrAuthInvalidated(chain)
++                    chain.proceed(chain.request())
++                }
++                .build()
++        }
++
++        /**
++         * Returns a fresh client-order array when signed-in Android VR should be tried before
++         * ANDROID_NO_SDK on fallback. Never mutates [CLIENT_ORDER_TO_USE] or displaces index 0.
++         */
++        private fun resolveClientOrder(prioritizeVrAuth: Boolean): Array<ClientType> {
++            if (!IS_YOUTUBE ||
++                SPOOF_STREAMING_DATA_DEFAULT_CLIENT == ClientType.ANDROID_NO_SDK ||
++                !prioritizeVrAuth
++            ) {
++                return CLIENT_ORDER_TO_USE
++            }
++
++            val vrIndex = CLIENT_ORDER_TO_USE.indexOf(ClientType.ANDROID_VR)
++            val noSdkIndex = CLIENT_ORDER_TO_USE.indexOf(ClientType.ANDROID_NO_SDK)
++            if (vrIndex > noSdkIndex && noSdkIndex > 0) {
++                val reordered = CLIENT_ORDER_TO_USE.copyOf()
++                reordered[noSdkIndex] = ClientType.ANDROID_VR
++                reordered[vrIndex] = ClientType.ANDROID_NO_SDK
++                return reordered
++            }
++            return CLIENT_ORDER_TO_USE
++        }
++
+         private val liveStreams: ByteArrayFilterGroup =
+             ByteArrayFilterGroup(
+                 null,
+@@ -176,14 +252,15 @@
+             appendSignIn = false
+ 
+             if (clientType == ClientType.ANDROID_VR) {
++                val vrAuthorization = YouTubeVRAuthPatch.getValidAuthorization()
+                 val finalRequestHeader: MutableMap<String, String> =
+                     LinkedHashMap(requestHeader.size)
+                 for (key in requestHeader.keys) {
+                     val value = requestHeader[key]
+                     if (value != null) {
+                         if (key == AUTHORIZATION_HEADER) {
+-                            if (YouTubeVRAuthPatch.isAuthorizationAvailable()) {
+-                                finalRequestHeader[AUTHORIZATION_HEADER] = YouTubeVRAuthPatch.getAuthorization()
++                            if (vrAuthorization.isNotEmpty()) {
++                                finalRequestHeader[AUTHORIZATION_HEADER] = vrAuthorization
+                                 appendSignIn = true
+                             }
+                             continue
+@@ -345,6 +422,201 @@
+                 }
+             }
+             return streamingData
++        }
++
++        internal fun prepareAuthenticatedVrRequest(
++            apiUrl: String,
++            route: CompiledRoute,
++            clientType: ClientType,
++            requestBody: ByteArray,
++            finalRequestHeader: Map<String, String>,
++            expectedVrAuth: String,
++        ): PreparedVrCall? {
++            val handleBox = VrTransmitHandleBox()
++            val requestBuilder = Request.Builder()
++                .url(apiUrl + route.compiledRoute)
++                .post(requestBody.toRequestBody(JSON_MEDIA_TYPE))
++                .header("Content-Type", "application/json")
++                .header("User-Agent", clientType.userAgent)
++                .header("X-YouTube-Client-Name", clientType.id.toString())
++                .header("X-YouTube-Client-Version", clientType.clientVersion)
++                .header("X-GOOG-API-FORMAT-VERSION", "2")
++                .tag(VrTransmitHandleBox::class.java, handleBox)
++
++            for (key in VR_REQUEST_HEADER_KEYS) {
++                if (!clientType.supportsCookies &&
++                    (key == AUTHORIZATION_HEADER || key == PAGE_ID_HEADER)
++                ) {
++                    continue
++                }
++                val value = finalRequestHeader[key]
++                if (value != null) {
++                    requestBuilder.header(key, value)
++                }
++            }
++
++            val call = vrOkHttpClient.newCall(requestBuilder.build())
++            val transmitHandle = YouTubeVRAuthPatch.beginVrTransmit(expectedVrAuth, call::cancel)
++            if (transmitHandle == null) {
++                appendSignIn = false
++                call.cancel()
++                return null
++            }
++            handleBox.handle = transmitHandle
++
++            if (!transmitHandle.isActive()) {
++                appendSignIn = false
++                call.cancel()
++                YouTubeVRAuthPatch.endVrTransmit(transmitHandle)
++                return null
++            }
++
++            return PreparedVrCall(call, transmitHandle)
++        }
++
++        internal fun executePreparedVrCall(
++            prepared: PreparedVrCall,
++            videoId: String,
++        ): ByteArray? {
++            val startTime = System.currentTimeMillis()
++            try {
++                prepared.call.execute().use { response ->
++                    val responseCode = response.code
++                    if (responseCode == 200) {
++                        return response.body?.bytes() ?: ByteArray(0)
++                    }
++                    handleConnectionError(
++                        ("Playback error (App is outdated?) " + ClientType.ANDROID_VR + ": "
++                                + responseCode + " response: " + response.message),
++                        null
++                    )
++                }
++            } catch (ex: SocketTimeoutException) {
++                handleConnectionError("Connection timeout", ex)
++            } catch (ex: IOException) {
++                if (!prepared.handle.isActive()) {
++                    appendSignIn = false
++                    Logger.printDebug { "Aborted ANDROID_VR request before transmit because VR authorization is no longer valid (videoId: $videoId)" }
++                } else {
++                    handleConnectionError("Network error", ex)
++                }
++            } catch (ex: Exception) {
++                Logger.printException({ "send failed" }, ex)
++            } finally {
++                YouTubeVRAuthPatch.endVrTransmit(prepared.handle)
++                Logger.printDebug { "Fetching video streams request end (videoId: $videoId, took: ${(System.currentTimeMillis() - startTime)} ms)" }
++            }
++            return null
++        }
++
++        private fun sendAuthenticatedVrBytes(
++            clientType: ClientType,
++            videoId: String,
++            tParameter: String,
++            finalRequestHeader: Map<String, String>,
++            expectedVrAuth: String,
++        ): ByteArray? {
++            Logger.printDebug { "Fetching video streams for: $videoId using client: $clientType" }
++            try {
++                val requestBody = if (clientType.requireJS) {
++                    createJSRequestBody(
++                        clientType = clientType,
++                        videoId = videoId,
++                        isGVS = true,
++                        isInlinePlayback = SPOOF_STREAMING_DATA_USE_JS_BYPASS_FAKE_BUFFERING,
++                    )
++                } else {
++                    createApplicationRequestBody(
++                        clientType = clientType,
++                        videoId = videoId,
++                    )
++                }
++                val prepared = prepareAuthenticatedVrRequest(
++                    YT_API_URL,
++                    getStreamingDataRoute(
++                        tParameter,
++                        SPOOF_STREAMING_DATA_USE_JS_BYPASS_FAKE_BUFFERING
++                    ),
++                    clientType,
++                    requestBody,
++                    finalRequestHeader,
++                    expectedVrAuth,
++                ) ?: run {
++                    Logger.printDebug { "Aborted ANDROID_VR request before transmit because VR authorization is no longer valid (videoId: $videoId)" }
++                    return null
++                }
++                return executePreparedVrCall(prepared, videoId)
++            } catch (ex: Exception) {
++                Logger.printException({ "send failed" }, ex)
++                return null
++            }
++        }
++
++        private fun processStreamBytes(
++            clientType: ClientType,
++            videoId: String,
++            streamBytes: ByteArray,
++        ): Pair<Boolean, StreamingData?> {
++            val playabilityStatus = getPlayabilityStatus(videoId, streamBytes)
++            if (playabilityStatus == "OK") {
++                var streamingData = parseFrom(ByteBuffer.wrap(streamBytes))
++
++                if (streamingData != null) {
++                    if (clientType.requireJS) {
++                        // ArrayList containing the deobfuscated streamingUrl
++                        val arrayLists = getDeobfuscatedUrlArrayList(
++                            videoId,
++                            streamBytes
++                        )
++                        if (arrayLists != null) {
++                            // MutableMap containing the deobfuscated streamingUrl.
++                            // This is used for clients where streamingUrl is obfuscated.
++                            val deobfuscatedAdaptiveFormatsArrayList =
++                                arrayLists.first
++                            val deobfuscatedFormatsArrayList =
++                                arrayLists.second
++                            val serverAbrStreamingUrl =
++                                arrayLists.third
++                            if (!deobfuscatedAdaptiveFormatsArrayList.isNullOrEmpty()) {
++                                streamingData =
++                                    deobfuscateStreamingData(
++                                        deobfuscatedUrlArrayList = deobfuscatedAdaptiveFormatsArrayList,
++                                        isAdaptiveFormats = true,
++                                        streamingData = streamingData
++                                    )
++                            }
++                            if (!deobfuscatedFormatsArrayList.isNullOrEmpty()) {
++                                streamingData =
++                                    deobfuscateStreamingData(
++                                        deobfuscatedUrlArrayList = deobfuscatedFormatsArrayList,
++                                        isAdaptiveFormats = false,
++                                        streamingData = streamingData
++                                    )
++                            }
++                            if (!serverAbrStreamingUrl.isNullOrEmpty()) {
++                                setServerAbrStreamingUrl(
++                                    streamingData,
++                                    serverAbrStreamingUrl
++                                )
++                            }
++
++                            lastSpoofedClient = clientType
++                            return Pair(true, streamingData)
++                        }
++                    } else {
++                        lastSpoofedClient = clientType
++                        return Pair(true, streamingData)
++                    }
++                } else {
++                    Logger.printDebug { "Ignore empty streamingData, (clientType: $clientType, videoId: $videoId)" }
++                }
++            } else if (playabilityStatus == "LIVE_STREAM_OFFLINE") {
++                Logger.printDebug { "Ignore UPCOMING video (videoId: $videoId)" }
++                return Pair(true, null)
++            } else {
++                Logger.printDebug { "Ignore unplayable video, (playabilityStatus: $playabilityStatus, clientType: $clientType, videoId: $videoId)" }
++            }
++            return Pair(false, null)
+         }
+ 
+         private fun send(
+@@ -418,7 +690,7 @@
+             lastSpoofedClient = null
+ 
+             // Retry with different client if empty response body is received.
+-            for (clientType in CLIENT_ORDER_TO_USE) {
++            for (clientType in resolveClientOrder(YouTubeVRAuthPatch.isAuthorizationAvailable())) {
+                 if (clientType.requireAuth &&
+                     StringUtils.isEmpty(requestHeader[AUTHORIZATION_HEADER])
+                 ) {
+@@ -428,6 +700,32 @@
+                 if (clientType.requireJS && reasonSkipped.isNotEmpty()) {
+                     Logger.printDebug { "Skipped javascript required client (reasonSkipped: $reasonSkipped, clientType: $clientType, videoId: $videoId)" }
+                     continue
++                }
++
++                if (clientType == ClientType.ANDROID_VR) {
++                    val finalRequestHeader = replaceHeader(clientType, requestHeader)
++                    val expectedVrAuth = finalRequestHeader[AUTHORIZATION_HEADER]
++                    if (expectedVrAuth != null) {
++                        val streamBytes = sendAuthenticatedVrBytes(
++                            clientType,
++                            videoId,
++                            tParameter,
++                            finalRequestHeader,
++                            expectedVrAuth,
++                        )
++                        if (streamBytes != null) {
++                            if (streamBytes.isEmpty()) {
++                                Logger.printDebug { "Received empty response (clientType: $clientType, videoId: $videoId)" }
++                            } else {
++                                lastSpoofedClient = null
++                                val result = processStreamBytes(clientType, videoId, streamBytes)
++                                if (result.first) {
++                                    return result.second
++                                }
++                            }
++                        }
++                        continue
++                    }
+                 }
+ 
+                 val connection = send(
+@@ -466,66 +764,9 @@
+                                         // Parses the Proto Buffer and returns StreamingData (GeneratedMessage).
+                                         val streamBytes: ByteArray = stream.toByteArray()
+ 
+-                                        val playabilityStatus =
+-                                            getPlayabilityStatus(videoId, streamBytes)
+-                                        if (playabilityStatus == "OK") {
+-                                            var streamingData =
+-                                                parseFrom(ByteBuffer.wrap(streamBytes))
+-
+-                                            if (streamingData != null) {
+-                                                if (clientType.requireJS) {
+-                                                    // ArrayList containing the deobfuscated streamingUrl
+-                                                    val arrayLists = getDeobfuscatedUrlArrayList(
+-                                                        videoId,
+-                                                        streamBytes
+-                                                    )
+-                                                    if (arrayLists != null) {
+-                                                        // MutableMap containing the deobfuscated streamingUrl.
+-                                                        // This is used for clients where streamingUrl is obfuscated.
+-                                                        val deobfuscatedAdaptiveFormatsArrayList =
+-                                                            arrayLists.first
+-                                                        val deobfuscatedFormatsArrayList =
+-                                                            arrayLists.second
+-                                                        val serverAbrStreamingUrl =
+-                                                            arrayLists.third
+-                                                        if (!deobfuscatedAdaptiveFormatsArrayList.isNullOrEmpty()) {
+-                                                            streamingData =
+-                                                                deobfuscateStreamingData(
+-                                                                    deobfuscatedUrlArrayList = deobfuscatedAdaptiveFormatsArrayList,
+-                                                                    isAdaptiveFormats = true,
+-                                                                    streamingData = streamingData
+-                                                                )
+-                                                        }
+-                                                        if (!deobfuscatedFormatsArrayList.isNullOrEmpty()) {
+-                                                            streamingData =
+-                                                                deobfuscateStreamingData(
+-                                                                    deobfuscatedUrlArrayList = deobfuscatedFormatsArrayList,
+-                                                                    isAdaptiveFormats = false,
+-                                                                    streamingData = streamingData
+-                                                                )
+-                                                        }
+-                                                        if (!serverAbrStreamingUrl.isNullOrEmpty()) {
+-                                                            setServerAbrStreamingUrl(
+-                                                                streamingData,
+-                                                                serverAbrStreamingUrl
+-                                                            )
+-                                                        }
+-
+-                                                        lastSpoofedClient = clientType
+-                                                        return streamingData
+-                                                    }
+-                                                } else {
+-                                                    lastSpoofedClient = clientType
+-                                                    return streamingData
+-                                                }
+-                                            } else {
+-                                                Logger.printDebug { "Ignore empty streamingData, (clientType: $clientType, videoId: $videoId)" }
+-                                            }
+-                                        } else if (playabilityStatus == "LIVE_STREAM_OFFLINE") {
+-                                            Logger.printDebug { "Ignore UPCOMING video (videoId: $videoId)" }
+-                                            return null
+-                                        } else {
+-                                            Logger.printDebug { "Ignore unplayable video, (playabilityStatus: $playabilityStatus, clientType: $clientType, videoId: $videoId)" }
++                                        val result = processStreamBytes(clientType, videoId, streamBytes)
++                                        if (result.first) {
++                                            return result.second
+                                         }
+                                     }
+                                 }
+diff --git a/extensions/shared/src/main/java/app/revanced/extension/youtube/settings/preference/SpoofStreamingDataSignInPreference.java b/extensions/shared/src/main/java/app/revanced/extension/youtube/settings/preference/SpoofStreamingDataSignInPreference.java
+--- a/extensions/shared/src/main/java/app/revanced/extension/youtube/settings/preference/SpoofStreamingDataSignInPreference.java
++++ b/extensions/shared/src/main/java/app/revanced/extension/youtube/settings/preference/SpoofStreamingDataSignInPreference.java
+@@ -9,7 +9,6 @@
+ import android.util.Pair;
+ import android.widget.LinearLayout;
+ 
+-import app.revanced.extension.shared.innertube.client.YouTubeClient;
+ import app.revanced.extension.shared.patches.auth.YouTubeVRAuthPatch;
+ import app.revanced.extension.shared.ui.CustomDialog;
+ import app.revanced.extension.youtube.settings.Settings;
+@@ -20,7 +19,7 @@
+     private void init() {
+         setSelectable(true);
+         setOnPreferenceClickListener(this);
+-        setEnabled(Settings.SPOOF_STREAMING_DATA_DEFAULT_CLIENT.get() == YouTubeClient.ClientType.ANDROID_VR);
++        setEnabled(true);
+     }
+ 
+     public SpoofStreamingDataSignInPreference(Context context, AttributeSet attrs, int defStyleAttr, int defStyleRes) {
+@@ -50,7 +49,31 @@
+         String dialogTitle = str("revanced_spoof_streaming_data_sign_in_android_vr_dialog_title");
+         String dialogMessage = str("revanced_spoof_streaming_data_sign_in_android_vr_dialog_message");
+         String resetButtonText = str("revanced_spoof_streaming_data_sign_in_android_vr_dialog_reset_text");
+-        if (YouTubeVRAuthPatch.isDeviceCodeAvailable()) {
++        if (!Settings.SPOOF_STREAMING_DATA.get()) {
++            boolean hasStoredCredentials = YouTubeVRAuthPatch.hasStoredCredentials();
++            dialogPair = CustomDialog.create(
++                    context,
++                    // Title.
++                    dialogTitle,
++                    // Message.
++                    dialogMessage,
++                    // No EditText.
++                    null,
++                    // OK button text.
++                    null,
++                    // OK button action.
++                    () -> {
++                    },
++                    // Cancel button action.
++                    null,
++                    // Neutral button text.
++                    hasStoredCredentials ? resetButtonText : null,
++                    // Neutral button action.
++                    hasStoredCredentials ? YouTubeVRAuthPatch::clearAll : null,
++                    // Dismiss dialog when onNeutralClick.
++                    true
++            );
++        } else if (YouTubeVRAuthPatch.isDeviceCodeAvailable()) {
+             dialogPair = CustomDialog.create(
+                     context,
+                     // Title.
