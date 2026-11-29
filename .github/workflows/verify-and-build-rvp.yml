@@ -162,6 +162,13 @@ jobs:
           chmod +x gradlew
           ./gradlew :extensions:shared:assembleDebugAndroidTest --no-daemon
 
+      - name: Enable KVM for Android Emulator
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          ls -la /dev/kvm || true
+
       - name: Run connectedDebugAndroidTest on Android Emulator
         uses: reactivecircus/android-emulator-runner@v2
         env:
@@ -169,10 +176,11 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           INJECT_INTENTIONAL_FAILURE: ${{ inputs.inject_intentional_failure || false }}
         with:
-          api-level: 34
+          api-level: 33
           arch: x86_64
           target: default
-          emulator-options: -no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim
+          emulator-options: -no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
+          emulator-boot-timeout: 600
           disable-animations: true
           script: |
             bash <<'EOF'
@@ -284,6 +292,7 @@ jobs:
             android_test_exit.env
             android_p1_1_logcat.txt
             android_p1_1_server_records.txt
+            upstream/extensions/shared/build/outputs/apk/androidTest/debug/
             upstream/extensions/shared/build/outputs/androidTest-results/
             upstream/extensions/shared/build/reports/androidTests/
           if-no-files-found: warn
