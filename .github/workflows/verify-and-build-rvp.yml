@@ -162,12 +162,29 @@ jobs:
           chmod +x gradlew
           ./gradlew :extensions:shared:assembleDebugAndroidTest --no-daemon
 
-      - name: Enable KVM for Android Emulator
+      - name: Enable KVM & Write Emulator Test Runner Script
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
           ls -la /dev/kvm || true
+          cat <<'EOF' > run_android_test.sh
+          #!/usr/bin/env bash
+          set -o pipefail
+          adb logcat -c || true
+          EXTRA_ARGS=()
+          if [ "${INJECT_INTENTIONAL_FAILURE:-false}" = "true" ]; then
+            EXTRA_ARGS+=(-Pandroid.testInstrumentationRunnerArguments.forceIntentionalFailure=true)
+          fi
+          set +e
+          (cd upstream && ./gradlew :extensions:shared:connectedDebugAndroidTest "${EXTRA_ARGS[@]}" --no-daemon --info) 2>&1 | tee android_test_run.log
+          GRADLE_RC=${PIPESTATUS[0]}
+          set -e
+          adb logcat -d -s RVX_P1_1_TEST:I > android_p1_1_logcat.txt || true
+          echo "GRADLE_EXIT_CODE=$GRADLE_RC" > android_test_exit.env
+          exit "$GRADLE_RC"
+          EOF
+          chmod +x run_android_test.sh
 
       - name: Run connectedDebugAndroidTest on Android Emulator
         uses: reactivecircus/android-emulator-runner@v2
@@ -182,22 +199,7 @@ jobs:
           emulator-options: -no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
           emulator-boot-timeout: 600
           disable-animations: true
-          script: |
-            bash <<'EOF'
-            set -o pipefail
-            adb logcat -c || true
-            EXTRA_ARGS=()
-            if [ "${INJECT_INTENTIONAL_FAILURE:-false}" = "true" ]; then
-              EXTRA_ARGS+=(-Pandroid.testInstrumentationRunnerArguments.forceIntentionalFailure=true)
-            fi
-            set +e
-            (cd upstream && ./gradlew :extensions:shared:connectedDebugAndroidTest "${EXTRA_ARGS[@]}" --no-daemon --info) 2>&1 | tee android_test_run.log
-            GRADLE_RC=${PIPESTATUS[0]}
-            set -e
-            adb logcat -d -s RVX_P1_1_TEST:I > android_p1_1_logcat.txt || true
-            echo "GRADLE_EXIT_CODE=$GRADLE_RC" > android_test_exit.env
-            exit "$GRADLE_RC"
-            EOF
+          script: bash ./run_android_test.sh
 
       - name: Summarize Results & Per-Case Server Records
         if: always()
